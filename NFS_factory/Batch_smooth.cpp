@@ -149,7 +149,7 @@ Batch_smooth::Batch_smooth(long long fblim, int lbp, int mfb, int max_bits_in_in
 	{
 		pipeline = three_lp_stage ? 1 : default_pipeline(backend, tree_size, max_bits_in_input, true, gpu_reserve);
 	}
-	pipelined = pipeline > 1 && !three_lp_stage;
+	pipelined = pipeline > 1;
 	const int num_slots = pipelined ? pipeline : 1;
 	for (int i = 0; i < num_slots; i++)
 	{
@@ -909,6 +909,12 @@ void Batch_smooth::Submit()
 		return;
 	}
 
+	if (three_lp_stage)
+	{
+		//Its relations are written where they were written when the batch was checked here: before those of the batch of the first
+		//stage whose candidates filled it (see Reserve_output).
+		s->reserved = writer->Reserve_output();
+	}
 	unique_lock<mutex> guard(lock);
 	s->sequence = submitted++;
 	s->stamp = profile_now();
@@ -918,7 +924,7 @@ void Batch_smooth::Submit()
 	filling = free_slots.front();
 	free_slots.pop_front();
 	guard.unlock();
-	reader_blocked += profile_add(PROF_WAIT_READER, t) - t;
+	reader_blocked += profile_add(Wait_profile(), PROF_WAIT_READER, t) - t;
 }
 
 //The polynomial values of a batch (the second stage checks the cofactors that were added), the product tree of the values,
@@ -1100,7 +1106,7 @@ void Batch_smooth::Run_checks(Batch_slot& s)
 //The time of a batch of a pipeline since its last stage, for the profile.
 void Batch_smooth::Stage(Batch_slot& s, profile_stage stage)
 {
-	if (pipelined)
+	if (pipelined && !three_lp_stage)
 	{
 		const unsigned long long now = profile_now();
 		profile_stages[result_sink ? 1 : 0][stage] += now - s.stamp;
@@ -1195,10 +1201,15 @@ void Batch_smooth::Tree_worker()
 		Batch_slot* s = tree_queue.front();
 		tree_queue.pop_front();
 		guard.unlock();
-		profile_add(PROF_WAIT_TREES, t);
+		profile_add(Wait_profile(), PROF_WAIT_TREES, t);
 
 		Stage(*s, STAGE_WAIT_TREES);
+		t = profile_now();
 		Run_trees(*s);
+		if (three_lp_stage)
+		{
+			profile_add(PROF_3LP, t);
+		}
 		Stage(*s, STAGE_TREES);
 
 		guard.lock();
@@ -1224,7 +1235,12 @@ void Batch_smooth::Collect_worker()
 		guard.unlock();
 
 		Stage(*s, STAGE_WAIT_CHECKS);
+		const unsigned long long t = profile_now();
 		Run_checks(*s);
+		if (three_lp_stage)
+		{
+			profile_add(PROF_3LP, t);
+		}
 
 		guard.lock();
 		trees_done.push_back(s);
@@ -1258,12 +1274,20 @@ void Batch_smooth::Check_worker()
 		}
 		trees_done.erase(find(trees_done.begin(), trees_done.end(), s));
 		guard.unlock();
-		profile_add(PROF_WAIT_CHECKS, t);
+		profile_add(Wait_profile(), PROF_WAIT_CHECKS, t);
 
 		Stage(*s, STAGE_WAIT_ORDER);
+		t = profile_now();
 		Order_checks(*s);
+		if (three_lp_stage)
+		{
+			profile_add(PROF_3LP, t);
+		}
+		else
+		{
+			profile_stage_batches[result_sink ? 1 : 0]++;
+		}
 		Stage(*s, STAGE_ORDER);
-		profile_stage_batches[result_sink ? 1 : 0]++;
 
 		guard.lock();
 		checked++;
@@ -1684,7 +1708,15 @@ void Batch_smooth::Output_solutions(Batch_slot& s)
 	}
 	num_relations_found += (long long)o->lines.size();
 	s.entries = 0;
-	writer->Queue_output(o);
+	if (s.reserved != NULL)
+	{
+		writer->Fill_output(s.reserved, o);
+		s.reserved = NULL;
+	}
+	else
+	{
+		writer->Queue_output(o);
+	}
 }
 
 //Hand the relations found in a batch to the writer: its thread, or at once without a pipeline.
@@ -1696,11 +1728,41 @@ void Batch_smooth::Queue_output(Output_batch* o)
 		return;
 	}
 	//The checks wait when the writer falls behind, so that the relations found do not pile up in memory, and the position that is
-	//saved for a resume stays close to the one that is read.
+	//saved for a resume stays close to the one that is read; but not while the writer waits for a batch of a pipelined 3LP second
+	//stage (Reserve_output), which would hold up the first stage as long as that batch takes.
 	unique_lock<mutex> guard(output_lock);
-	output_changed.wait(guard, [this] { return output_queue.size() < MAX_OUTPUT_QUEUE || writer_stopping; });
+	output_changed.wait(guard, [this] { return output_queue.size() < MAX_OUTPUT_QUEUE || writer_stopping || output_queue.front()->pending; });
 	output_queue.push_back(o);
 	output_changed.notify_all();
+}
+
+//A place in the writer's queue (of a pipelined writer) for the relations of a batch of a pipelined 3LP second stage, which is
+//checked in threads of its own: they are written there, between the batches of the first stage, as when the batch was checked as
+//soon as it was full (Fill_output). The writer waits at the place until then, and the first stage goes on meanwhile.
+Output_batch* Batch_smooth::Reserve_output()
+{
+	Output_batch* place = new Output_batch;
+	place->pending = true;
+	lock_guard<mutex> guard(output_lock);
+	output_queue.push_back(place);
+	return place;
+}
+
+//The relations o of a batch of the second stage, for their place in the writer's queue.
+void Batch_smooth::Fill_output(Output_batch* place, Output_batch* o)
+{
+	{
+		lock_guard<mutex> guard(output_lock);
+		*place = move(*o);
+		place->pending = false;
+	}
+	delete o;
+	output_changed.notify_all();
+}
+
+bool Batch_smooth::Front_ready()
+{
+	return !output_queue.empty() && !output_queue.front()->pending;
 }
 
 //The thread of the writer: the batches of relations found, in order, and at the end (Flush_writer) the ones still held.
@@ -1709,8 +1771,9 @@ void Batch_smooth::Writer_worker()
 	unique_lock<mutex> guard(output_lock);
 	for (;;)
 	{
-		output_changed.wait(guard, [this] { return writer_stopping || flush_requested || results_arrived || !output_queue.empty(); });
-		if (results_arrived && output_queue.empty() && !flush_requested)
+		//A place of the second stage at the front of the queue holds up the batches behind it, and a flush waits for the queue.
+		output_changed.wait(guard, [this] { return writer_stopping || (flush_requested && output_queue.empty()) || results_arrived || Front_ready(); });
+		if (results_arrived && !Front_ready() && !(flush_requested && output_queue.empty()))
 		{
 			//Factors of the other side arrived: write the batches that waited for them.
 			results_arrived = false;
@@ -1723,7 +1786,7 @@ void Batch_smooth::Writer_worker()
 			continue;
 		}
 		results_arrived = false;
-		if (!output_queue.empty())
+		if (Front_ready())
 		{
 			Output_batch* o = output_queue.front();
 			output_queue.pop_front();
@@ -1735,7 +1798,7 @@ void Batch_smooth::Writer_worker()
 			output_changed.notify_all();
 			continue;
 		}
-		if (flush_requested)
+		if (flush_requested && output_queue.empty())
 		{
 			writer_busy = true;
 			guard.unlock();

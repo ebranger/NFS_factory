@@ -1824,8 +1824,12 @@ int main(int argc, char* argv[])
 		}
 		else
 		{
-			cout << "Checking 3LP candidates of up to " << mfb << " bits against all primes up to 2^" << lbp << " during the run." << endl;
-			second_stage = new Batch_smooth(lim, lbp, mfb, 3 * lbp, outputfile, checked_poly, param->smoothness_checking_side, param->print_limit, other_poly, param->cado_format, param->tree_levels, param->backend, true);
+			//With a pipeline on the CPU, the second stage checks its batches in threads of its own (2 batches: one being filled), so that
+			//the first stage does not wait for them; on the GPU, where they are fast, a second batch would take its memory there.
+			const int second_pipeline = (batch->Get_pipeline() > 1 && param->backend != TREE_BACKEND_GPU) ? 2 : 1;
+			cout << "Checking 3LP candidates of up to " << mfb << " bits against all primes up to 2^" << lbp << " during the run"
+				<< ((second_pipeline > 1) ? ", in threads of their own." : ".") << endl;
+			second_stage = new Batch_smooth(lim, lbp, mfb, 3 * lbp, outputfile, checked_poly, param->smoothness_checking_side, param->print_limit, other_poly, param->cado_format, param->tree_levels, param->backend, true, second_pipeline);
 			if (param->keys_only)
 			{
 				second_stage->Set_keys_only();

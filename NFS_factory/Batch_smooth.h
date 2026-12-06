@@ -57,6 +57,7 @@ struct Output_batch
 	long long candidate_bytes; //the size of the 3LP candidate file with the candidates of the batch, -1 if there is none
 	bool failed; //the candidates of the batch could not be written
 	long long position[2];
+	bool pending = false; //a place in the writer's queue for a batch of the 3LP second stage that is still being checked (Reserve_output)
 };
 
 //The relations of one batch, from reading them to writing the smooth ones: the input, the tree with their values as leaves,
@@ -88,6 +89,7 @@ struct Batch_slot
 	vector<vector<unsigned long long>> item_found; //and in an other_stage, its prime factors.
 	vector<int> candidate_index; //3LP candidates of the batch, sent on after the batch is checked.
 	vector<mpz_class> candidate_cofactor;
+	Output_batch* reserved = NULL; //in a pipelined 3LP second stage, the place of its relations in the writer's queue
 };
 
 class Batch_smooth
@@ -105,8 +107,11 @@ public:
 	//pipeline of threads while the next ones are read: the trees (tree_threads of them, 0 for DEFAULT_TREE_THREADS), then the
 	//cofactors and the factor lists of the relations found (Run_checks, by a thread for each of the other batches in progress, which
 	//mostly wait for the GPU), then the steps that must be done in the order of the batches (one thread), and the output (one
-	//thread), so that the output does not depend on the pipeline. The second stage always uses 1, and its relations are written by
-	//the writer of the first stage.
+	//thread), so that the output does not depend on the pipeline. The relations of the second stage are written by the writer of the
+	//first stage. It uses 1, which checks a batch of candidates in the thread that fills it (the steps in the order of the batches of
+	//the first stage, which wait meanwhile), or 2 (when the first stage is pipelined, on the CPU): its batches are then checked in
+	//threads of their own while the first stage goes on, and their relations are written at the place in the writer's queue that the
+	//batch got when it was submitted (Reserve_output), where they went before, so that the output is the same.
 	Batch_smooth(long long fblim, int lbp, int mfb, int max_bits_in_input, string filename, Polynomial* input_poly, int batch_checking_side, int print_limit, Polynomial* other_side_poly, bool rebuild_other_side, int max_tree_levels, tree_backend_kind backend, bool three_lp_stage = false, int pipeline = 1, int tree_threads = 0);
 	~Batch_smooth(void);
 	void Finish(); //Check the remaining relations, and any 3LP candidates in the second stage. Call once, after the last relation.
@@ -186,6 +191,9 @@ private:
 	Other_side_factoring* other_factoring; //NULL if the other side's norms are factored on the CPU; on the GPU, for those other_stage leaves
 	tree_backend_kind backend_kind;
 	void Queue_output(Output_batch* o);
+	Output_batch* Reserve_output();
+	void Fill_output(Output_batch* place, Output_batch* o);
+	bool Front_ready(); //the writer's queue has a batch to write first (not a place still waiting for its relations); under output_lock
 	void Writer_take(Output_batch* o);
 	void Write_held(bool flush);
 	bool Batch_ready(const Output_batch& o);
@@ -299,6 +307,8 @@ private:
 	//The pipeline. A slot is free, being filled (filling), waiting for or in the tree stage (tree_queue), or waiting for or in
 	//the checks, which take the batches in sequence.
 	profile_counter* profile; //profile_cycles, or profile_cycles_3lp for the second stage
+	//The counters of the waits of the pipeline: those of a pipelined second stage are its own, not the first stage's.
+	profile_counter* Wait_profile() { return three_lp_stage ? profile : profile_cycles; }
 	vector<Batch_slot*> slots;
 	Batch_slot* filling;
 	long long read_position[2];
