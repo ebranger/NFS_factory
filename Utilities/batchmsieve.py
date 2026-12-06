@@ -54,9 +54,10 @@ Usage
 
 Options (all are remembered in NAME.cfg, so a restart needs none of them)
   -dir FOLDER     folder with the pre-sieved relation files: every file in it
-                  ending in .bin, .out (text) or .ab (NFS_factory_GPU format)
-                  is used, whatever its name. Files with the same name and
-                  another ending are the same relations in another format.
+                  ending in .ab, .bin or .out (text) is used, whatever its
+                  name. Files with the same name and another ending are the
+                  same relations in another format (.ab is used first, then
+                  .out, then .bin).
                   The files are checked in name order (file2 before file10).
                   Give -dir several times if the files are spread over several
                   folders; on a restart, -dir replaces the folders remembered.
@@ -75,9 +76,13 @@ Options (all are remembered in NAME.cfg, so a restart needs none of them)
                   msieve_gpu, which stores the matrix only once on the GPU
                   (msieve option single_copy=1, GPU_LA_OPTIONS in the script)
   -cpu            all on the CPU (default for a new job)
-  -threads N      NFS_factory processes on the CPU (one relation file each),
-                  threads of NFS_factory_GPU and msieve. Default: half the
-                  logical processors (usually the physical cores).
+  -threads N      processor threads (logical processors) to use: the trees
+                  NFS_factory runs at once (-cpu), and the threads of
+                  NFS_factory_GPU and msieve. Default: CPU_CORES at the top
+                  of the script, or if that is 0, all logical processors for
+                  NFS_factory and half of them (usually the physical cores)
+                  for msieve and NFS_factory_GPU. Only a -threads given on
+                  the command line is remembered in NAME.cfg.
   -gpunum N       the GPU to use (default 0)
   -filter "OPTS"  extra msieve filtering options. Default: target_density=120
                   for degree 4 and higher, none for degree 3 (it failed there).
@@ -87,9 +92,8 @@ Options (all are remembered in NAME.cfg, so a restart needs none of them)
                   out). Give it several times for several files; on a
                   restart, -exclude replaces the files remembered.
 
-Switching between -cpu and -gpu when a job is restarted is fine: the job
-continues from the relation file where the other one stopped. The files
-already checked are listed in NAME.done.
+Switching between -cpu and -gpu when a job is restarted is fine: the other
+program continues the list of relation files where the first one stopped.
 
 Programs
   NFS_factory (for -cpu), NFS_factory_GPU and msieve_gpu (CUDA build, for
@@ -111,16 +115,22 @@ Steps, each skipped when its output exists, so the same command resumes:
   2. Batch checking (NAME.dat.cyc missing) until msieve filtering succeeds.
      The relations are added to NAME.dat; progress is in NAME.job.resume
      and NAME.done.
-     CPU: NFS_factory on one relation file per process, a round of -threads
-     files at a time; filtering is tried after the round that reaches the
-     target, and after a failure once 10% of the target more is found.
-     GPU: the relation files left (.ab where there is one) are written to
-     NAME.list, and one NFS_factory_GPU process checks them, appending to
-     NAME.dat itself (progress in NAME.dat.resume), until the target is
+     The relation files left are written to NAME.list, and one NFS_factory
+     process (-cpu) or NFS_factory_GPU process (-gpu) checks them, appending
+     to NAME.dat itself (progress in NAME.dat.resume), until the target is
      reached. If filtering fails it continues for 10% of the target more.
+     On the CPU, NFS_factory checks the batches in a pipeline, -threads
+     trees at once and two batches more in progress, with CPU_TREE_LEVELS
+     tree levels (not with three large primes on the checked side, see the
+     top of the script); it reads NAME.cpu.poly, which is NAME.poly with
+     these settings added (trees, pipeline, treelevels). Any of them given
+     in NAME.poly is used instead.
   3. Linear algebra (NAME.dat.dep missing): msieve -nc2, or -ncr from the
      checkpoint NAME.dat.chk; with -gpu, msieve_gpu with single_copy=1.
-  4. Square root: msieve -nc3, and the summary s<difficulty>-NAME.txt.
+  4. Square root: msieve -nc3, and the summary s<difficulty>-NAME.txt. If it
+     finds no factors and the linear algebra had only a few dependencies, the
+     relations are filtered again with a cap (filter_maxrels) and steps 3-4
+     are repeated, once per number (NAME.refilter marks that this was done).
 """
 
 import datetime
@@ -131,7 +141,6 @@ import os
 import platform
 import random
 import re
-import shutil
 import subprocess
 import sys
 import time
@@ -139,6 +148,13 @@ import time
 # --------------------------------------------------------------------------
 # Configuration
 # --------------------------------------------------------------------------
+
+# Logical processors (processor threads) to use: the default of -threads,
+# for all programs. 0 chooses them: all logical processors for the batch
+# checking on the CPU (one NFS_factory process that runs that many trees at
+# once), and half of them (usually the physical cores) for msieve and
+# NFS_factory_GPU. Set it to leave part of the processor to other work.
+CPU_CORES = 0
 
 SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__))
 SCRIPT_NAME = os.path.basename(__file__)   # in the help and the log
@@ -154,6 +170,32 @@ MSIEVE_GPU = 'Filer/msieve_gpu'  # CUDA build: linear algebra with -gpu
 # msieve_gpu options for the linear algebra: single_copy=1 stores the matrix
 # only once on the GPU, so larger matrices fit in its memory.
 GPU_LA_OPTIONS = 'single_copy=1'
+# Batch checking on the CPU: one NFS_factory process with a pipeline of
+# batches (trees: the threads, pipeline: two more, -threads: the threads, for
+# the checks and the 3LP second stage). Each batch in progress holds a tree;
+# CPU_TREE_LEVELS keeps them small (17 levels: about 0.1 GB per batch), and
+# was faster than more levels (SNFS-220, 28 trees: 17 levels 1.03M pairs/s in
+# 2.4 GB, 19 levels 0.86M/s in 8.1 GB). With three large primes on the checked
+# side (mfb more than 2 lpb) it is left out: treelevels also limits the tree
+# of the 3LP second stage, whose small batches then cost much more (SNFS-218,
+# 16 trees: 0.84M pairs/s without it, 0.54M/s with 17 levels; the first stage
+# chose 16 levels itself). The batches in progress are limited to half of the
+# free memory, at CPU_BATCH_MB each.
+CPU_TREE_LEVELS = 17
+CPU_BATCH_MB = 150
+# When the square root finds no factors and the linear algebra recovered
+# fewer than FEW_DEPENDENCIES dependencies, the relations are filtered again
+# with a cap on how many msieve reads (filter_maxrels), once per number. With a
+# large surplus of relations msieve stops merging far below target_density,
+# and that light matrix gives only a few dependencies; a little less surplus
+# gives a normal matrix (10^183+2037: all 12.0M relations 2 dependencies,
+# 11.5M 36). The cap starts at REFILTER_START of the relations and is then
+# searched by bisection (at most REFILTER_TRIES filterings) until the matrix
+# reaches REFILTER_GOOD of the target density.
+FEW_DEPENDENCIES = 16
+REFILTER_START = 0.95
+REFILTER_TRIES = 5
+REFILTER_GOOD = 0.85
 # When filtering fails, filtering is tried again once this fraction of the
 # target more relations has been found (CPU and GPU).
 MORE_RELS = 0.10
@@ -191,15 +233,17 @@ class Job:
         self.cyc = name + '.dat.cyc'
         self.dep = name + '.dat.dep'
         self.chk = name + '.dat.chk'
+        self.refilter = name + '.refilter'   # refiltered once already
         self.resume = name + '.job.resume'
         self.minrels = name + '.minrels'
         self.minrels_all = os.path.join(os.path.dirname(name), MINRELS_ALL)
         self.list = name + '.list'
         self.done = name + '.done'           # relation files already checked
-        # NFS_factory_GPU writes to NAME.dat, so its files are named after it
-        self.gpu_resume = self.dat + '.resume'
-        self.gpu_status = self.dat + '.status'
-        self.cpu_out = name + '.T'           # NFS_factory output, NAME.T<j>
+        # NFS_factory(_GPU) writes to NAME.dat, so its files are named after it
+        self.factory_resume = self.dat + '.resume'
+        self.factory_status = self.dat + '.status'
+        self.cpu_poly = name + '.cpu.poly'   # NAME.poly with the pipeline settings
+        self.cpu_out = name + '.T'           # output of older versions (removed)
 
 
 # --------------------------------------------------------------------------
@@ -258,6 +302,44 @@ def start_exe(job, exe, args, cwd=None):
             '{2:s}.'.format(exe_path(exe), str(e), PATHS_SET_IN))
 
 
+def threads(factory_cpu=False):
+    """-threads (given now or remembered in NAME.cfg), else CPU_CORES, else
+    all logical processors for NFS_factory on the CPU (factory_cpu) and half
+    of them for msieve and NFS_factory_GPU."""
+    n = CFG.get('threads') or CPU_CORES
+    if n:
+        return n
+    cpus = multiprocessing.cpu_count()
+    return cpus if factory_cpu else max(1, cpus // 2)
+
+
+def free_memory_mb():
+    """Free physical memory in MB, 0 if unknown."""
+    try:
+        if sys.platform.startswith('win'):
+            import ctypes
+
+            class MemoryStatus(ctypes.Structure):
+                _fields_ = [('dwLength', ctypes.c_ulong), ('dwMemoryLoad', ctypes.c_ulong),
+                            ('ullTotalPhys', ctypes.c_ulonglong),
+                            ('ullAvailPhys', ctypes.c_ulonglong),
+                            ('ullTotalPageFile', ctypes.c_ulonglong),
+                            ('ullAvailPageFile', ctypes.c_ulonglong),
+                            ('ullTotalVirtual', ctypes.c_ulonglong),
+                            ('ullAvailVirtual', ctypes.c_ulonglong),
+                            ('ullAvailExtendedVirtual', ctypes.c_ulonglong)]
+            st = MemoryStatus()
+            st.dwLength = ctypes.sizeof(MemoryStatus)
+            if ctypes.windll.kernel32.GlobalMemoryStatusEx(ctypes.byref(st)):
+                return st.ullAvailPhys // (1 << 20)
+            return 0
+        with open('/proc/meminfo') as f:
+            m = re.search(r'MemAvailable:\s+(\d+) kB', f.read())
+        return int(m.group(1)) // 1024 if m else 0
+    except Exception:
+        return 0
+
+
 def run_msieve(job, args, gpu=False):
     """Run msieve from its own folder on the files of this job."""
     files = ['-s', job.dat, '-l', job.log, '-i', job.ini, '-nf', job.fb]
@@ -265,7 +347,7 @@ def run_msieve(job, args, gpu=False):
     if gpu:
         files = ['-g', str(CFG['gpunum'])] + files
     exe = MSIEVE_GPU if gpu else MSIEVE
-    p = start_exe(job, exe, files + ['-t', str(CFG['threads'])] + args,
+    p = start_exe(job, exe, files + ['-t', str(threads())] + args,
                   cwd=os.path.dirname(exe_path(exe)))
     return p.wait()
 
@@ -276,11 +358,6 @@ def count_lines(fn):
         for block in iter(lambda: f.read(1 << 24), b''):
             n += block.count(b'\n')
     return n
-
-
-def append_file(src, dst):
-    with open(src, 'rb') as i, open(dst, 'ab') as o:
-        shutil.copyfileobj(i, o, 1 << 24)
 
 
 def is_probable_prime(n):
@@ -400,8 +477,8 @@ def load_settings(job, opts):
     changed = {k for k, v in opts.items() if k != 'minrels' and cfg.get(k) != v}
     cfg.update({k: v for k, v in opts.items() if k != 'minrels'})
     cfg.setdefault('mode', 'cpu')
-    cfg.setdefault('threads', max(1, multiprocessing.cpu_count() // 2))
     cfg.setdefault('gpunum', 0)
+    # threads is saved only when given; otherwise threads() chooses it every run
     if not cfg.get('dir'):
         die(job, 'Error: give the folder with the relation files with -dir FOLDER')
     with open(job.cfg, 'w') as f:
@@ -426,13 +503,14 @@ def stem(path):
     return os.path.splitext(os.path.basename(path.strip()))[0]
 
 
-def relation_files(gpu):
-    """[(stem, path)] of the relation files (.bin, .out, .ab) in the -dir
-    folders, in natural order of the names. For the CPU .out is used rather
-    than .bin (it cannot read .ab); NFS_factory_GPU prefers .ab (a converter
-    writes its file under that name only once it is complete), then .out,
-    then .bin. Other files (such as .ab.tmp) and the -exclude names are ignored."""
-    rank = {'.ab': 0, '.out': 1, '.bin': 2} if gpu else {'.out': 1, '.bin': 2}
+def relation_files():
+    """[(stem, path)] of the relation files (.ab, .out, .bin) in the -dir
+    folders, in natural order of the names. .ab is used first (a quarter of
+    the size of .bin, and a converter writes its file under that name only
+    once it is complete), then .out, then .bin; NFS_factory and
+    NFS_factory_GPU read all of them, so the list suits both. Other files
+    (such as .ab.tmp) and the -exclude names are ignored."""
+    rank = {'.ab': 0, '.out': 1, '.bin': 2}
     exclude = set(CFG.get('exclude', []))
     best = {}
     for d in CFG['dir']:
@@ -554,8 +632,8 @@ def filter_options(poly):
 def setup(job, poly):
     """Start a new factorization: msieve input files and an empty NAME.dat."""
     output(job, '-> Setting up a new factorization')
-    for f in ([job.resume, job.done, job.list, job.gpu_resume, job.gpu_status]
-              + glob.glob(job.cpu_out + '*')):
+    for f in ([job.resume, job.refilter, job.done, job.list, job.factory_resume, job.factory_status,
+               job.cpu_poly] + glob.glob(job.cpu_out + '*')):
         delete_file(f)
     p = poly['params']
     with open(job.ini, 'w') as f:
@@ -627,7 +705,9 @@ def failed_filtering(job, res, target):
 def filter_relations(job, poly):
     """msieve filtering; True if it succeeded (NAME.dat.cyc written)."""
     # -v: also print msieve's progress (duplicates, singletons, merging) here
-    if run_msieve(job, ['-v', '-nc1'] + filter_options(poly)):
+    # msieve takes all -nc1 options in one argument
+    opts = filter_options(poly)
+    if run_msieve(job, ['-v', '-nc1'] + ([' '.join(opts)] if opts else [])):
         die(job, 'msieve filtering failed')
     return os.path.exists(job.cyc)
 
@@ -640,14 +720,11 @@ def batch_check(job, poly, dirs_changed):
         res['RELS'] = count_lines(job.dat) - 1
     if os.path.exists(job.list) and 'GPU_BASE' not in res:
         # NAME.job.resume was lost; RELS was counted from NAME.dat above.
-        drop_list(job, res, read_keys(job.gpu_resume))
-    if os.path.exists(job.list) and (CFG['mode'] == 'cpu' or dirs_changed):
-        leave_gpu(job, res)
-    if CFG['mode'] == 'gpu':
-        gpu_batch_check(job, poly, res)
-    else:
-        cpu_batch_check(job, poly, res)
-    for f in ([job.resume, job.done, job.list, job.gpu_resume, job.gpu_status]
+        drop_list(job, res, read_keys(job.factory_resume))
+    if os.path.exists(job.list) and dirs_changed:
+        leave_list(job, res)
+    list_batch_check(job, poly, res)
+    for f in ([job.resume, job.done, job.list, job.factory_resume, job.factory_status, job.cpu_poly]
               + glob.glob(job.cpu_out + '*')):
         delete_file(f)
 
@@ -658,104 +735,86 @@ def all_checked(job):
         '{0:s}.'.format(minrels_file(job)))
 
 
-def run_factory(job, chunk):
-    """Run NFS_factory on the files in chunk at the same time. Returns the
-    output file names, or exits if a process fails."""
-    outs = ['{0:s}{1:d}'.format(job.cpu_out, j) for j in range(len(chunk))]
-    for out in outs:
-        delete_file(out)
-    procs = []
-    try:
-        for (_, path), out in zip(chunk, outs):
-            procs.append(start_exe(job, NFS_FACTORY, [job.poly, path, out]))
-        rets = [p.wait() for p in procs]
-    finally:
-        for p in procs:
-            if p.poll() is None:
-                p.kill()
-    for (k, _), out, ret in zip(chunk, outs, rets):
-        if ret and ret not in IGNORED_EXIT_CODES:
-            die(job, 'NFS_factory failed on {0:s} (exit code {1:d})'.format(k, ret))
-        if not os.path.exists(out):
-            die(job, 'NFS_factory wrote no output for {0:s}'.format(k))
-    return outs
+def write_cpu_poly(job):
+    """NAME.cpu.poly for NFS_factory on the CPU: NAME.poly with trees,
+    pipeline and treelevels added, unless NAME.poly gives them (treelevels
+    not with three large primes on the checked side, see CPU_TREE_LEVELS).
+    Returns the lines added."""
+    with open(job.poly) as f:
+        lines = [line.rstrip('\r\n') for line in f]
+    keys = {}
+    for line in lines:
+        key, sep, val = re.sub('#.*', '', line).partition(':')
+        if sep:
+            keys[key.strip()] = val.strip()
+    side = 'a' if keys.get('side') == '1' else 'r'   # the side NFS_factory checks
+    three_lp = int(keys.get('mfb' + side, 0)) > 2 * int(keys.get('lpb' + side, 0))
+    trees = threads(factory_cpu=True)
+    pipeline = trees + 2
+    free = free_memory_mb()
+    if free:
+        pipeline = max(2, min(pipeline, free // 2 // CPU_BATCH_MB))
+    settings = [('trees', min(trees, pipeline - 1)), ('pipeline', pipeline)]
+    if not three_lp:
+        settings.append(('treelevels', CPU_TREE_LEVELS))
+    added = ['{0:s}: {1:d}'.format(k, v) for k, v in settings if k not in keys]
+    with open(job.cpu_poly, 'w') as f:
+        for line in lines + added:
+            print(line, file=f)
+    return added
 
 
-def cpu_batch_check(job, poly, res):
-    """Step 2 on the CPU: NFS_factory processes, one relation file each."""
-    files = relation_files(gpu=False)
-    if not files:
-        die(job, 'No relation files (.bin or .out) in {0:s}'.format(', '.join(CFG['dir'])))
-    rels = res['RELS']
-    done = read_done(job)
-    todo = [f for f in files if f[0] not in done]
-    output(job, '-> {0:d} relation files, {1:d} left to check; {2:d} relations so far'
-           .format(len(files), len(todo), rels))
-
-    while not os.path.exists(job.cyc):
-        if not todo:
-            all_checked(job)
-        chunk, todo = todo[:CFG['threads']], todo[CFG['threads']:]
-        output(job, '-> Batch checking input files {0:s}'
-               .format(', '.join(k for k, _ in chunk)))
-        start_time = time.time()
-        outs = run_factory(job, chunk)
-
-        # Add the relations to NAME.dat before recording the progress: if this is
-        # interrupted, the round is checked again and msieve removes duplicates.
-        for out in outs:
-            rels += count_lines(out)
-            append_file(out, job.dat)
-            delete_file(out)
-        add_done(job, [k for k, _ in chunk])
-        res['RELS'] = rels
-        write_resume(job, res)
-        output(job, 'LatSieveTime: {0:d}'.format(int(time.time() - start_time)), console=False)
-
-        target = target_relations(job)
-        output(job, 'Found {0:d} relations, {1:2.1f}% of the target ({2:d}).'
-               .format(rels, 100.0 * rels / target, target))
-        if rels >= max(target, res.get('NEXT', 0)) and not filter_relations(job, poly):
-            failed_filtering(job, res, target)
-
-
-def run_factory_gpu(job, rels):
-    """Run NFS_factory_GPU on NAME.list, appending to NAME.dat, until it has
-    found rels relations from the list (also counting its earlier runs on
-    it). Returns its status."""
-    delete_file(job.gpu_status)
-    p = start_exe(job, NFS_FACTORY_GPU, [job.poly, '-list', job.list, job.dat,
-                                         '-rels', str(rels), '-threads', str(CFG['threads']),
-                                         '-gpu', str(CFG['gpunum'])])
+def run_factory(job, rels):
+    """Run NFS_factory (-cpu) or NFS_factory_GPU (-gpu) on NAME.list,
+    appending to NAME.dat, until it has found rels relations from the list
+    (also counting its earlier runs on it). Returns its status."""
+    delete_file(job.factory_status)
+    if CFG['mode'] == 'gpu':
+        exe = NFS_FACTORY_GPU
+        args = [job.poly, '-list', job.list, job.dat, '-rels', str(rels),
+                '-threads', str(threads()), '-gpu', str(CFG['gpunum'])]
+    else:
+        added = write_cpu_poly(job)
+        output(job, '-> {0:s}: {1:s}'.format(job.cpu_poly, ', '.join(added) if added else
+                                              'the pipeline settings of {0:s}'.format(job.poly)))
+        # -threads: the parallel parts of the checks, and of the 3LP second
+        # stage, which runs in the thread of the steps in batch order (SNFS-218
+        # with 3LP, 16 trees: 0.84M pairs/s with -threads 16, 0.63M/s with 1;
+        # SNFS-184 without 3LP, 28 trees: -threads 1 and 28 alike).
+        exe = NFS_FACTORY
+        args = [job.cpu_poly, '-list', job.list, job.dat, '-rels', str(rels),
+                '-threads', str(threads(factory_cpu=True))]
+    p = start_exe(job, exe, args)
     try:
         ret = p.wait()
     finally:
         if p.poll() is None:
             p.kill()
-    status = read_keys(job.gpu_status)
+    status = read_keys(job.factory_status)
     # -1 (4294967295 on Windows): unreadable relation file, bad poly or no GPU
     if (ret and ret not in IGNORED_EXIT_CODES) or not status or status.get('error') == '1':
-        die(job, 'NFS_factory_GPU failed (exit code {0:d}{1:s}); running the same command '
-            'again resumes it'.format(ret, ', see {0:s}'.format(job.gpu_status) if status else ''))
+        die(job, '{0:s} failed (exit code {1:d}{2:s}); running the same command again resumes '
+            'it'.format(os.path.basename(exe), ret,
+                        ', see {0:s}'.format(job.factory_status) if status else ''))
     return status
 
 
-def sync_gpu_output(job, res):
-    """Bring NAME.dat and RELS in line with the resume file of NFS_factory_GPU:
+def sync_output(job, res):
+    """Bring NAME.dat and RELS in line with the resume file of NFS_factory(_GPU):
     the relations up to the output size saved there count. Anything after it
     (the batch of an interrupted run) is cut off, as a resumed run of
-    NFS_factory_GPU does itself; before its first saved batch, that is all it
+    NFS_factory does itself; before its first saved batch, that is all it
     wrote. Returns its resume keys."""
-    fres = read_keys(job.gpu_resume)
+    fres = read_keys(job.factory_resume)
     if 'output' in fres:
         end, found = int(fres['output']), int(fres.get('found', 0))
     else:
         end, found = res['GPU_SIZE'], 0
     size = os.path.getsize(job.dat)
     if size < end:
-        die(job, '{0:s} is shorter than when the GPU checking started or than {1:s} says. '
+        die(job, '{0:s} is shorter than when the checking of the list started or than {1:s} says. '
             'Delete {2:s}, {1:s} and {3:s} and run again to count the relations in {0:s} '
-            'and check all relation files again.'.format(job.dat, job.gpu_resume, job.list,
+            'and check all relation files again.'.format(job.dat, job.factory_resume, job.list,
                                                          job.resume))
     if size > end:
         output(job, '-> Removing {0:d} bytes of an interrupted batch from the end of {1:s}'
@@ -768,10 +827,10 @@ def sync_gpu_output(job, res):
 
 
 def drop_list(job, res, fres):
-    """Stop using NAME.list (and NFS_factory_GPU's files for it): the files of
-    the list before the one NFS_factory_GPU was on (fres: its resume keys)
-    are added to NAME.done. The CPU, or a new list, continues from that file,
-    which is checked again from its start."""
+    """Stop using NAME.list (and NFS_factory's files for it): the files of
+    the list before the one NFS_factory was on (fres: its resume keys) are
+    added to NAME.done. A new list continues from that file, which is
+    checked again from its start."""
     with open(job.list) as f:
         listed = [line.strip() for line in f if line.strip()]
     if fres.get('complete') == '1':
@@ -782,43 +841,45 @@ def drop_list(job, res, fres):
     res.pop('GPU_BASE', None)
     res.pop('GPU_SIZE', None)
     write_resume(job, res)
-    for f in (job.list, job.gpu_resume, job.gpu_status):
+    for f in (job.list, job.factory_resume, job.factory_status):
         delete_file(f)
 
 
-def leave_gpu(job, res):
-    """Keep the relations NFS_factory_GPU has added to NAME.dat and continue
-    from the relation file it was on: on the CPU, or with a new list."""
-    drop_list(job, res, sync_gpu_output(job, res))
+def leave_list(job, res):
+    """Keep the relations NFS_factory has added to NAME.dat and continue from
+    the relation file it was on, with a new list."""
+    drop_list(job, res, sync_output(job, res))
     output(job, '-> {0:d} relation files checked so far; continuing with the others'
            .format(len(read_done(job))))
 
 
-def gpu_batch_check(job, poly, res):
-    """Step 2 on the GPU: one NFS_factory_GPU process on a list of the
-    relation files, resumed with a higher target while filtering fails."""
+def list_batch_check(job, poly, res):
+    """Step 2: one NFS_factory (-cpu) or NFS_factory_GPU (-gpu) process on a
+    list of the relation files, resumed with a higher target while filtering
+    fails."""
     if not os.path.exists(job.list):
         done = read_done(job)
-        files = [f for f in relation_files(gpu=True) if f[0] not in done]
+        files = [f for f in relation_files() if f[0] not in done]
         if not files:
             if done:
                 all_checked(job)
             die(job, 'No relation files (.ab, .bin or .out) in {0:s}'
                 .format(', '.join(CFG['dir'])))
-        # NFS_factory_GPU appends to NAME.dat; a resume file of an earlier list
+        # NFS_factory appends to NAME.dat; a resume file of an earlier list
         # (with the same name) would make it cut NAME.dat to that size.
-        delete_file(job.gpu_resume)
-        delete_file(job.gpu_status)
+        # Outputs of older versions (one process per file) are not in NAME.done.
+        for f in [job.factory_resume, job.factory_status] + glob.glob(job.cpu_out + '*'):
+            delete_file(f)
         res.update(GPU_BASE=res['RELS'], GPU_SIZE=os.path.getsize(job.dat))
         write_resume(job, res)
-        # NFS_factory_GPU knows the list by its name, so it is not changed afterwards.
+        # NFS_factory knows the list by its name, so it is not changed afterwards.
         with open(job.list, 'w') as f:
             for _, path in files:
                 print(os.path.abspath(path), file=f)
         output(job, '-> {0:d} relation files (from {1:s}, {2:d} of them .ab) listed in {3:s}'
                .format(len(files), files[0][0], sum(p.lower().endswith('.ab') for _, p in files),
                        job.list))
-    sync_gpu_output(job, res)
+    sync_output(job, res)
     output(job, '-> {0:d} relations so far'.format(res['RELS']))
 
     while not os.path.exists(job.cyc):
@@ -826,10 +887,11 @@ def gpu_batch_check(job, poly, res):
         want = max(target, res.get('NEXT', 0))
         status = {}
         if res['RELS'] < want:
-            output(job, '-> Batch checking on the GPU until {0:d} relations'.format(want))
+            output(job, '-> Batch checking on the {0:s} until {1:d} relations'
+                   .format(CFG['mode'].upper(), want))
             start_time = time.time()
-            status = run_factory_gpu(job, want - res['GPU_BASE'])
-            sync_gpu_output(job, res)
+            status = run_factory(job, want - res['GPU_BASE'])
+            sync_output(job, res)
             output(job, 'LatSieveTime: {0:d}'.format(int(time.time() - start_time)),
                    console=False)
             output(job, 'Found {0:d} relations, {1:2.1f}% of the target ({2:d}); '
@@ -842,6 +904,84 @@ def gpu_batch_check(job, poly, res):
             failed_filtering(job, res, target)
         if status.get('complete') == '1':
             all_checked(job)
+
+
+def last_match(job, pattern):
+    """The last match of pattern in NAME.log, or None."""
+    found = None
+    with open(job.log, errors='replace') as f:
+        for line in f:
+            m = re.search(pattern, line)
+            if m:
+                found = m
+    return found
+
+
+def count_relations(job):
+    """Relations in NAME.dat, without msieve's free relations (b = 0)."""
+    n = 0
+    with open(job.dat, 'rb') as f:
+        for line in f:
+            if b':' in line and not re.match(rb'-?\d+,0:', line):
+                n += 1
+    return n
+
+
+def refilter(job, opts):
+    """Filter again with a cap on the relations (msieve filter_maxrels),
+    searching for a cap whose matrix is near the target density. True if one
+    was found (NAME.dat.cyc written, NAME.dat.dep removed)."""
+    opts = [o for o in opts if not o.startswith('filter_maxrels=')]
+    density = next((float(o.split('=', 1)[1]) for o in opts
+                    if o.startswith('target_density=')), 70.0)
+    total = count_relations(job)
+    lo, hi = 0, total    # caps known to give too few cycles / a light matrix
+    cap = int(REFILTER_START * total)
+    for _ in range(REFILTER_TRIES):
+        for f in (job.cyc, job.dep, job.chk, job.dat + '.mat'):
+            delete_file(f)
+        output(job, '-> Refiltering with at most {0:d} of the {1:d} relations'.format(cap, total))
+        # msieve takes all -nc1 options in one argument
+        if run_msieve(job, ['-v', '-nc1', ' '.join(opts + ['filter_maxrels={0:d}'.format(cap)])]):
+            die(job, 'msieve filtering failed')
+        if not os.path.exists(job.cyc):
+            lo = cap
+            output(job, '-> Too few relations at {0:d}'.format(cap))
+        else:
+            m = last_match(job, r'weight of \d+ cycles is about \d+ \(([\d.]+)/cycle\)')
+            weight = float(m.group(1)) if m else 0.0
+            if weight >= REFILTER_GOOD * density:
+                output(job, '-> {0:.1f} nonzeros per cycle at {1:d} relations (target density '
+                       '{2:g})'.format(weight, cap, density))
+                return True
+            hi = cap
+            output(job, '-> Only {0:.1f} nonzeros per cycle at {1:d} relations (target density '
+                   '{2:g})'.format(weight, cap, density))
+        cap = (lo + hi) // 2 if lo else int(REFILTER_START * hi)
+    # Nothing better found: filter as before, so a restart finds the usual files.
+    delete_file(job.cyc)
+    run_msieve(job, ['-v', '-nc1', ' '.join(opts)])
+    return False
+
+
+def retry_with_refilter(job, opts):
+    """After a square root without factors: refilter and run the linear
+    algebra again if there were only a few dependencies and this number has
+    not been refiltered yet (NAME.refilter). True if the square root should
+    be run again."""
+    m = last_match(job, r'recovered (\d+) nontrivial dependencies')
+    deps = int(m.group(1)) if m else 0
+    if deps >= FEW_DEPENDENCIES or os.path.exists(job.refilter):
+        return False
+    output(job, '-> The square root failed with only {0:d} dependencies; filtering again with '
+           'fewer relations'.format(deps))
+    if not refilter(job, opts):
+        output(job, '-> Refiltering found no better matrix')
+        return False
+    with open(job.refilter, 'w') as f:
+        print('refiltered after {0:d} dependencies'.format(deps), file=f)
+    linear_algebra(job)
+    return True
 
 
 def linear_algebra(job):
@@ -913,7 +1053,8 @@ def write_summary(job, poly, st):
         with open(job.poly) as pf:
             for line in pf:
                 w(line.rstrip('\r\n'))
-        w('Batch checking on the {0:s}, {1:d} threads'.format(CFG['mode'].upper(), CFG['threads']))
+        w('Batch checking on the {0:s}, {1:d} threads'.format(
+            CFG['mode'].upper(), threads(factory_cpu=CFG['mode'] == 'cpu')))
         w('Factor base limits: {0:s}/{1:s}'.format(p['rlim'], p['alim']))
         w('Large primes per side: {0:d}'.format(LARGEP))
         w('Large prime bits: {0:s}/{1:s}'.format(p['lpbr'], p['lpba']))
@@ -939,6 +1080,8 @@ def square_root(job, poly):
         die(job, 'msieve square root failed (exit code {0:d})'.format(ret))
     st = read_log(job, poly['n'])
     if not st['factors']:
+        if retry_with_refilter(job, filter_options(poly)):
+            return square_root(job, poly)
         die(job, 'The square root found no factors; see {0:s}'.format(job.log))
     for d in sorted(st['factors']):
         output(job, 'factor: {0:d}'.format(d))
@@ -980,9 +1123,10 @@ def main():
             ' (default for {0:s} {1:d}, the pre-sieved side)'.format(*presieved_lpb(poly))))
 
     output(job, '-> SNFS difficulty {0:d}, degree {1:d}, m = {2:d}; batch checking and linear '
-           'algebra on the {3:s}; relation files in {4:s}'
+           'algebra on the {3:s} ({4:d} threads for the batch checking, {5:d} for msieve); '
+           'relation files in {6:s}'
            .format(poly['difficulty'], poly['degree'], poly['m'], CFG['mode'].upper(),
-                   ', '.join(CFG['dir'])))
+                   threads(factory_cpu=CFG['mode'] == 'cpu'), threads(), ', '.join(CFG['dir'])))
 
     if not os.path.exists(job.dat):
         setup(job, poly)
