@@ -1,6 +1,7 @@
 #include "Batch_smooth.h"
 #include <vector>
 #include <algorithm>
+#include <functional>
 #include <iostream>
 #include <math.h>
 #include <cerrno>
@@ -1836,8 +1837,9 @@ int Batch_smooth::Other_prime_bits()
 
 //The other_stage of the writer, if the other side's norms are factored on the GPU, when the first relations whose other side is
 //rebuilt are written (first).
-//Its bound is chosen from the norms of a sample of those relations (OTHER_STAGE_SAMPLE), factored on the CPU: the smallest 2^k with
-//on average at most OTHER_STAGE_PRIMES_ABOVE primes above it per norm. The tree then finds most of the primes, and the split of the
+//Its bound is chosen from the norms of a sample of those relations (OTHER_STAGE_SAMPLE), factored on the GPU: the smallest bound
+//(any number, as rlim/alim, from 2^OTHER_STAGE_MIN_BOUND_BITS up to OTHER_STAGE_BOUND and 2^lpb) with on average at most
+//OTHER_STAGE_PRIMES_ABOVE primes above it per norm. The tree then finds most of the primes, and the split of the
 //cofactor into one or two large primes most of the rest; the few norms with more primes above the bound are factored by Pollard
 //rho. A higher bound makes the tree slower, and a lower one leaves more norms to Pollard rho. For SNFS-184 (primes up to 2^26) 2^22
 //was best (68 s for 1.2G relations, against 80 s with 2^26 and 91 s with 2^28; 2.5 primes above 2^22 on average), and for SNFS-240
@@ -1868,12 +1870,12 @@ void Batch_smooth::Create_other_stage(const Output_batch& first)
 	}
 	const string lpb_name = string("lpb") + (side == 0 ? "a" : "r");
 
-	//The sample: for each norm, the number of its primes above 2^k (k from OTHER_STAGE_MIN_BOUND_BITS to max_bits), or -1 if it did
-	//not factor; and whether it has a prime of 2^lpb or more.
-	const int num_bounds = max_bits - OTHER_STAGE_MIN_BOUND_BITS + 1;
+	//The sample: the primes of each norm above 2^OTHER_STAGE_MIN_BOUND_BITS, whether it did not factor, and whether it has a prime of
+	//2^lpb or more.
+	const unsigned long long min_bound = 1ULL << OTHER_STAGE_MIN_BOUND_BITS, max_bound = 1ULL << max_bits;
 	const int n = (int)min(first.waiting.size(), (size_t)OTHER_STAGE_SAMPLE);
-	vector<int> above((size_t)n * num_bounds, 0);
-	vector<char> over_lpb(n, 0);
+	vector<vector<unsigned long long>> above(n);
+	vector<char> not_factored(n, 0), over_lpb(n, 0);
 	const auto start = chrono::steady_clock::now();
 	//Factored as a job of other_factoring: a norm that is not smooth then costs little, where the search of the CPU for a factor
 	//that is not there takes up to a second. The few that the job leaves are factored on the CPU.
@@ -1906,54 +1908,47 @@ void Batch_smooth::Create_other_stage(const Output_batch& first)
 			norm = abs(norm);
 			count = (norm == 0) ? -1 : factor_general_wide(cpu_factors, norm.get_mpz_t(), MAX_FACTORS_IN_RELATION, Other_prime_bits());
 		}
-		int* row = &above[(size_t)i * num_bounds];
 		for (int j = 0; j < count; j++)
 		{
 			if (other_large_prime_bits > 0 && other_large_prime_bits < 64 && factors[j] >> other_large_prime_bits != 0)
 			{
 				over_lpb[i] = 1;
 			}
-			for (int k = 0; k < num_bounds; k++)
+			if (factors[j] > min_bound)
 			{
-				row[k] += (factors[j] > (1ULL << (OTHER_STAGE_MIN_BOUND_BITS + k)));
+				above[i].push_back(factors[j]);
 			}
 		}
-		if (count < 0)
-		{
-			row[0] = -1;
-		}
+		not_factored[i] = (count < 0);
 	});
 	int failed = 0, large = 0;
+	vector<unsigned long long> primes_above; //of the norms that factored
 	for (int i = 0; i < n; i++)
 	{
-		failed += (above[(size_t)i * num_bounds] < 0);
+		failed += not_factored[i];
 		large += over_lpb[i];
+		if (!not_factored[i])
+		{
+			primes_above.insert(primes_above.end(), above[i].begin(), above[i].end());
+		}
 	}
-	int bound_bits = max_bits;
+	//With the primes in decreasing order, at most allowed of them are above the one at index allowed: the smallest such bound.
+	unsigned long long bound = max_bound;
 	double mean = 0;
 	if (n - failed > 0)
 	{
-		for (int k = 0; k < num_bounds; k++)
-		{
-			long long total = 0;
-			for (int i = 0; i < n; i++)
-			{
-				const int* row = &above[(size_t)i * num_bounds];
-				total += (row[0] < 0) ? 0 : row[k];
-			}
-			mean = (double)total / (n - failed);
-			if (mean <= OTHER_STAGE_PRIMES_ABOVE)
-			{
-				bound_bits = OTHER_STAGE_MIN_BOUND_BITS + k;
-				break;
-			}
-		}
+		const size_t allowed = (size_t)(OTHER_STAGE_PRIMES_ABOVE * (n - failed));
+		sort(primes_above.begin(), primes_above.end(), greater<unsigned long long>());
+		bound = (primes_above.size() > allowed) ? primes_above[allowed] : min_bound;
+		bound = min(max_bound, max(min_bound, bound));
+		const size_t count_above = (size_t)count_if(primes_above.begin(), primes_above.end(), [bound](unsigned long long p) { return p > bound; });
+		mean = (double)count_above / (n - failed);
 	}
 	const double seconds = chrono::duration<double>(chrono::steady_clock::now() - start).count();
-	char text[64];
-	snprintf(text, sizeof(text), "%.1f primes above it on average, %.1f s", mean, seconds);
-	console_message("The factor lists of the other side of the relations found are batch checked against the primes up to 2^" + to_string(bound_bits) +
-		" (from " + to_string(n - failed) + " norms factored on the CPU: " + text + ").");
+	char text[96];
+	snprintf(text, sizeof(text), "%llu (2^%.2f) (from %d norms factored: %.1f primes above it on average, %.1f s).", bound, log2((double)bound),
+		n - failed, mean, seconds);
+	console_message(string("The factor lists of the other side of the relations found are batch checked against the primes up to ") + text);
 	//A relation was sieved with primes below 2^lpb on this side, so its norm factors with them: a few that do not can be spurious, but
 	//more than 1 % mean a wrong lpb (or relations of another polynomial).
 	if (100 * (failed + large) > n)
@@ -1977,13 +1972,13 @@ void Batch_smooth::Create_other_stage(const Output_batch& first)
 	//As many batches as fit in the memory of the GPU that is free now (the batches of the relations have theirs), up to
 	//OTHER_STAGE_PIPELINE; with one, the writer checks each batch of norms itself, as without a pipeline.
 	const int other_pipeline = pipelined ? max(1, min(OTHER_STAGE_PIPELINE, default_pipeline(backend_kind, OTHER_STAGE_LEVELS, norm_bits, false))) : 1;
-	other_stage = new Batch_smooth(1LL << bound_bits, Other_prime_bits(), OTHER_STAGE_MAX_COFACTOR_BITS, norm_bits, save_filename, other_poly,
+	other_stage = new Batch_smooth((long long)bound, Other_prime_bits(), OTHER_STAGE_MAX_COFACTOR_BITS, norm_bits, save_filename, other_poly,
 		1 - side, 1, NULL, false, OTHER_STAGE_LEVELS, backend_kind, false, other_pipeline);
 	other_stage->profile = profile_cycles_other;
 	for (Batch_slot* s : other_stage->slots)
 	{
 		//All of its leaves are factored: the norms of relations.
-		s->tree->Set_leaf_factoring((unsigned long long)1 << bound_bits, true, true);
+		s->tree->Set_leaf_factoring(bound, true, true);
 	}
 	other_stage->sink_batch_done = [this]
 	{

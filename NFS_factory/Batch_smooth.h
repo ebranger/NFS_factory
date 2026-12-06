@@ -22,7 +22,7 @@ using namespace std;
 //(and at most 2^lpb of that side: Batch_smooth::other_large_prime_bits), chosen from a sample (OTHER_STAGE_SAMPLE),
 #define OTHER_STAGE_MIN_BOUND_BITS 16 //and at least 2^this:
 #define OTHER_STAGE_SAMPLE 1000 //the norms of up to this many of the first relations found are factored on the CPU, and the bound is
-#define OTHER_STAGE_PRIMES_ABOVE 2.5 //the smallest power of two with at most this many primes above it per norm on average;
+#define OTHER_STAGE_PRIMES_ABOVE 2.5 //the smallest bound with at most this many primes above it per norm on average;
 #define OTHER_STAGE_LARGE_PRIME_BITS 32 //and their cofactors split into two large primes of up to this many bits (see Batch_smooth),
 //or as many as the large prime bound of that side, if that is more;
 #define MAX_LARGE_PRIME_BITS 34 //The largest large prime bound (lpbr, lpba) of either side.
