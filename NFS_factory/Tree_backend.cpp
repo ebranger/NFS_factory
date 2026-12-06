@@ -237,6 +237,7 @@ Cpu_tree_backend::Cpu_tree_backend(Tree_products* products, int levels, int max_
 	node.resize(2 * num_leaves - 1);
 	node_bits.resize(2 * num_leaves - 1);
 	cofactor.resize(num_leaves);
+	pair_result.resize(2 * levels);
 	mp_bitcnt_t bits = max_bits_in_input;
 	for (int depth = levels - 1; depth >= 0; depth--)
 	{
@@ -480,12 +481,13 @@ void Cpu_tree_backend::Remainder_level(int depth)
 {
 	for (int i = (1 << depth) - 1; i <= 2 * ((1 << depth) - 1); i += 2)
 	{
-		Remainder_pair(i);
+		Remainder_pair(i, depth);
 	}
 }
 
-void Cpu_tree_backend::Remainder_pair(int i)
+void Cpu_tree_backend::Remainder_pair(int i, int depth)
 {
+	mpz_class* pair_result = &this->pair_result[2 * depth];
 	mpz_srcptr parent = node[(i - 1) / 2].get_mpz_t();
 	mp_bitcnt_t parent_bits = node_bits[(i - 1) / 2];
 	mp_bitcnt_t precision = parent_bits + guard;
@@ -587,6 +589,7 @@ void Ntt_tree_backend::Product_level(int depth)
 void Ntt_tree_backend::Remainder_level(int depth)
 {
 	const int first = (1 << depth) - 1, count = 1 << depth;
+	mpz_class* pair_result = &this->pair_result[2 * depth]; //see Cpu_tree_backend::pair_result
 	for (int i = first; i < first + count; i += 2)
 	{
 		const int parent = (i - 1) / 2;

@@ -207,7 +207,7 @@ protected:
 	virtual void Product_level(int depth);
 	virtual void Remainder_level(int depth);
 	void Product_node(int i);
-	void Remainder_pair(int i);
+	void Remainder_pair(int i, int depth);
 	void Barrett_reduce(mpz_ptr r, mpz_srcptr a, mpz_srcptr x, mp_bitcnt_t e, mp_bitcnt_t bits);
 	void Truncated_product(mpz_ptr result, mpz_srcptr y, mpz_srcptr x, mp_bitcnt_t shift, mp_bitcnt_t precision);
 
@@ -219,5 +219,9 @@ protected:
 	std::vector<mpz_class> node;
 	std::vector<mpz_class> cofactor; //of the leaves
 	std::vector<mp_bitcnt_t> node_bits; //sizes of the product tree nodes, which set the scale of the fractions.
-	mpz_class shifted, inverse, root_remainder, quotient, temp, part, pair_result[2]; //temporaries.
+	mpz_class shifted, inverse, root_remainder, quotient, temp, part; //temporaries.
+	//The two fractions of a pair of nodes of the remainder tree, swapped into the nodes: two for each depth, so that a number only
+	//changes places with the nodes of one depth. With one pair for all depths, the large numbers of the top levels moved down
+	//into the lower levels, one more with each batch, and the memory of a long run grew without end (about 0.4 MB per batch).
+	std::vector<mpz_class> pair_result;
 };
