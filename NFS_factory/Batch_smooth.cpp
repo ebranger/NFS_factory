@@ -7,6 +7,7 @@
 #include <cerrno>
 #include <time.h>
 #include <limits.h>
+#include <numeric>
 #include <chrono>
 #include "cofactorize.h"
 
@@ -14,6 +15,7 @@
 #include "Prime_product.h"
 #include "Smooth_factor.h"
 #include "Parallel.h"
+
 
 using namespace std;
 
@@ -1409,6 +1411,16 @@ Batch_smooth::relation_status Batch_smooth::Format_relation(Batch_slot& s, int i
 {
 	const long long* a_vals = s.a_vals;
 	const long long* b_vals = s.b_vals;
+	if (std::gcd(a_vals[index], b_vals[index]) != 1)
+	{
+    	fprintf(stderr,
+        	"Rejected non-coprime relation: %lld,%lld gcd=%lld\n",
+        	a_vals[index], b_vals[index],
+        	std::gcd(a_vals[index], b_vals[index]));
+
+    	waiting = false;
+    	return RELATION_FACTORING_FAILED;
+	}
 	unsigned long long large[MAX_COFACTOR_PRIMES];
 	unsigned long long factors[MAX_FACTORS_IN_RELATION];
 	int num_factors = 0;
@@ -2398,4 +2410,4 @@ long long Batch_smooth::Get_num_relations_checked()
 long long Batch_smooth::Get_num_relations_found()
 {
 	return num_relations_found + ((second_stage != NULL) ? second_stage->Get_num_relations_found() : 0);
-}
+}
